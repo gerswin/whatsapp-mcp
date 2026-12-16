@@ -124,6 +124,11 @@ func serve() error {
 		return err
 	}
 	defer st.Close()
+	if n, err := st.BackfillLocations(); err != nil {
+		log.Warn("could not index stored locations", "err", err)
+	} else if n > 0 {
+		log.Info("indexed stored locations", "count", n)
+	}
 
 	var transcriber wa.Transcriber
 	if key := env("WHISPER_API_KEY", env("OPENAI_API_KEY", "")); key != "" {

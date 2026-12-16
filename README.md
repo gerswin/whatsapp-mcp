@@ -74,6 +74,7 @@ ingress:
 | `get_messages` | Mensajes de un chat, paginable hacia atrás, con sus reacciones y los resultados de las encuestas |
 | `search_messages` | Búsqueda de texto, incluidas las transcripciones |
 | `get_media` | Abre el archivo de un mensaje: imagen o sticker como imagen; audio, nota de voz o video como transcripción; documentos de texto como texto |
+| `get_locations` | Ubicaciones compartidas (pines y en tiempo real) con coordenadas y enlace a Google Maps; filtra por chat, fecha, solo en tiempo real o la última de cada persona |
 | `list_contacts` | Contactos de la agenda |
 | `check_numbers` | Verifica qué números tienen WhatsApp |
 | `list_groups` | Grupos de la cuenta |
@@ -134,6 +135,7 @@ En `DATA_DIR` quedan tres archivos SQLite: `whatsapp.db` (la sesión de WhatsApp
 - **Reacciones**: se guarda la reacción vigente de cada persona en cada mensaje.
 - **Votos de encuestas**: se guarda el voto vigente de cada persona. Los votos llegan cifrados con una clave que viaja con la encuesta, así que los de encuestas anteriores a la vinculación pueden no poder leerse.
 - **Estados**: no se guardan salvo con `STORE_STATUS=true`. En ese caso aparecen en el chat `status@broadcast` ("Status updates") y entran en la búsqueda. Sus fotos y videos solo se pueden abrir mientras WhatsApp los conserva (unas 24 horas).
+- **Ubicaciones**: de cada ubicación se guardan las coordenadas, el nombre y la dirección del lugar, y se listan con `get_locations`. De una ubicación en tiempo real se guarda la posición de la última actualización recibida (`updated_at`, `updates`). WhatsApp puede no enviar esas actualizaciones a los dispositivos vinculados: si `updates` es 1, la posición es la de cuando se empezó a compartir.
 - **Canales**: no se capturan al llegar. `get_channel_messages` los consulta a WhatsApp cuando el asistente los pide, y lo que se haya consultado queda guardado para poder abrir sus archivos y buscarlo.
 - Las tools de envío solo escriben a personas y grupos: no publican estados ni en canales.
 - Los tokens de cuenta y de OAuth se guardan solo como hash.

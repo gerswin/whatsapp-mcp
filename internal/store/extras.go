@@ -56,7 +56,7 @@ CREATE TABLE IF NOT EXISTS poll_votes (
 `
 
 // extraTables are the per-message tables that follow a message's lifetime.
-var extraTables = []string{"reactions", "polls", "poll_votes"}
+var extraTables = []string{"reactions", "polls", "poll_votes", "locations"}
 
 // SetReaction records the emoji a person has on a message; an empty emoji
 // means they removed it. Older updates than the stored one are ignored.
@@ -205,7 +205,7 @@ func (s *Store) annotatePolls(where string, args []any, byID map[string]*Message
 	return votes.Err()
 }
 
-// dropExtras removes the reactions and poll data of one message.
+// dropExtras removes the reactions, poll data and location of one message.
 func (s *Store) dropExtras(account, chatJID, messageID string) error {
 	for _, table := range extraTables {
 		if _, err := s.db.Exec(`DELETE FROM `+table+` WHERE account = ? AND chat_jid = ? AND message_id = ?`,
@@ -216,7 +216,7 @@ func (s *Store) dropExtras(account, chatJID, messageID string) error {
 	return nil
 }
 
-// dropOrphanExtras removes reactions and poll data whose message is gone.
+// dropOrphanExtras removes reactions, poll data and locations whose message is gone.
 func (s *Store) dropOrphanExtras() error {
 	for _, table := range extraTables {
 		if _, err := s.db.Exec(`DELETE FROM ` + table + ` WHERE NOT EXISTS (

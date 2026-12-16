@@ -64,6 +64,7 @@ func (m *Manager) captureMessage(client *whatsmeow.Client, account string, evt *
 		m.log.Error("failed to save message", "account", account, "id", msg.ID, "err", err)
 		return
 	}
+	m.captureLocation(account, msg, evt.Message, live)
 
 	if status {
 		// Everyone's status updates share one chat; do not name it after a poster.
@@ -135,14 +136,16 @@ func (m *Manager) captureHistory(client *whatsmeow.Client, account string, evt *
 func (m *Manager) saveHistory(client *whatsmeow.Client, account string, chatJID types.JID, webMsgs []*waWeb.WebMessageInfo) []store.Message {
 	var batch []store.Message
 	var sources []*waWeb.WebMessageInfo
+	var parsed []*waE2E.Message
 	for _, web := range webMsgs {
-		parsed, err := client.ParseWebMessage(chatJID, web)
-		if err != nil || parsed == nil || parsed.Message == nil {
+		evt, err := client.ParseWebMessage(chatJID, web)
+		if err != nil || evt == nil || evt.Message == nil {
 			continue
 		}
-		if msg, ok := convert(client, parsed); ok {
+		if msg, ok := convert(client, evt); ok {
 			batch = append(batch, msg)
 			sources = append(sources, web)
+			parsed = append(parsed, evt.Message)
 		}
 	}
 	if len(batch) == 0 {
@@ -155,6 +158,7 @@ func (m *Manager) saveHistory(client *whatsmeow.Client, account string, chatJID 
 	}
 	for i, msg := range batch {
 		m.captureHistoryExtras(client, account, msg, sources[i])
+		m.captureLocation(account, msg, parsed[i], false)
 	}
 	return batch
 }
@@ -191,7 +195,9 @@ func (m *Manager) recordSent(client *whatsmeow.Client, account string, chat type
 	}
 	if err := m.store.Save(account, stored); err != nil {
 		m.log.Error("failed to save sent message", "account", account, "id", id, "err", err)
+		return
 	}
+	m.captureLocation(account, stored, msg, false)
 }
 
 // convert turns a WhatsApp message event into a storable Message. ok is false

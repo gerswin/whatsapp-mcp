@@ -105,7 +105,7 @@ func Open(path string) (*Store, error) {
 	// One writer at a time; WAL keeps this cheap and avoids SQLITE_BUSY.
 	db.SetMaxOpenConns(1)
 
-	if _, err := db.Exec(schema + extrasSchema); err != nil {
+	if _, err := db.Exec(schema + extrasSchema + locationsSchema); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate message store: %w", err)
 	}
