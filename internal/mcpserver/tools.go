@@ -39,6 +39,9 @@ func (t *tools) register(s *mcp.Server, voiceNotes bool) {
 		"Find messages containing a text fragment (case-insensitive), across all chats or within one chat. Transcripts of voice notes are searched too. Newest first.",
 		readOnly, t.searchMessages)
 	t.addGetMedia(s)
+	addTool(s, "get_locations", "List shared locations",
+		"List the locations shared in chats (pins and live locations) with their coordinates and a Google Maps link, most recent first. A live location gives its last known position: WhatsApp may stop sending updates to linked devices, so check updated_at and updates before treating it as current.",
+		readOnly, t.getLocations)
 
 	addTool(s, "list_contacts", "List contacts",
 		"List the contacts saved on this WhatsApp account, optionally filtered by name or number.",

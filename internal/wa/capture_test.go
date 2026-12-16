@@ -277,3 +277,68 @@ func TestSendingIsLimitedToPeopleAndGroups(t *testing.T) {
 		}
 	}
 }
+
+func TestCaptureLocations(t *testing.T) {
+	mgr := newManager(t)
+	s := mgr.store
+
+	ana := types.NewJID("5511911112222", types.DefaultUserServer)
+	info := func(id string, minute int) types.MessageInfo {
+		return types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: ana, Sender: ana},
+			ID:            id,
+			PushName:      "Ana",
+			Timestamp:     at(minute),
+		}
+	}
+
+	pin := &waE2E.Message{LocationMessage: &waE2E.LocationMessage{
+		DegreesLatitude: proto.Float64(10.491016), DegreesLongitude: proto.Float64(-66.902061),
+		Name: proto.String("Café"), Address: proto.String("Av. Principal 12"),
+	}}
+	mgr.captureMessage(nil, "inst", &events.Message{Info: info("pin1", 1), Message: pin}, true)
+
+	live := func(lat float64, seq int64) *waE2E.Message {
+		return &waE2E.Message{LiveLocationMessage: &waE2E.LiveLocationMessage{
+			DegreesLatitude: proto.Float64(lat), DegreesLongitude: proto.Float64(-66.8),
+			Caption: proto.String("voy"), SequenceNumber: proto.Int64(seq),
+			AccuracyInMeters: proto.Uint32(12), SpeedInMps: proto.Float32(1.5),
+		}}
+	}
+	mgr.captureMessage(nil, "inst", &events.Message{Info: info("live1", 2), Message: live(10.50, 1)}, true)
+	// A later update of the same live location, with the same message id.
+	mgr.captureMessage(nil, "inst", &events.Message{Info: info("live1", 4), Message: live(10.55, 2)}, true)
+
+	got, err := s.Locations("inst", store.LocationQuery{})
+	if err != nil {
+		t.Fatalf("Locations: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("got %d locations, want 2: %+v", len(got), got)
+	}
+	byID := map[string]store.Location{}
+	for _, l := range got {
+		byID[l.MessageID] = l
+	}
+
+	p := byID["pin1"]
+	if p.Live || p.Name != "Café" || p.Address != "Av. Principal 12" || p.Latitude != 10.491016 || p.SenderJID != ana.String() || p.SenderName != "Ana" {
+		t.Fatalf("pin = %+v", p)
+	}
+	l := byID["live1"]
+	if !l.Live || l.Latitude != 10.55 || l.Sequence != 2 || l.Updates != 2 || !l.SentAt.Equal(at(2)) || !l.UpdatedAt.Equal(at(4)) {
+		t.Fatalf("live = %+v", l)
+	}
+	if l.AccuracyM != 12 || l.SpeedMps != 1.5 || l.Caption != "voy" {
+		t.Fatalf("live details = %+v", l)
+	}
+
+	// The chat history still shows the original message once.
+	msgs, err := s.Messages("inst", ana.String(), time.Time{}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 2 {
+		t.Fatalf("messages = %d, want 2", len(msgs))
+	}
+}

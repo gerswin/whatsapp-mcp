@@ -399,7 +399,7 @@ func TestToolList(t *testing.T) {
 	}
 
 	want := []string{
-		"get_status", "list_chats", "get_messages", "search_messages", "get_media",
+		"get_status", "list_chats", "get_messages", "search_messages", "get_media", "get_locations",
 		"list_contacts", "check_numbers", "list_groups", "get_group_info",
 		"list_channels", "get_channel_messages",
 		"send_text", "send_media", "send_voice_note", "send_location", "send_poll", "react_to_message", "mark_read",
@@ -413,7 +413,7 @@ func TestToolList(t *testing.T) {
 		t.Errorf("expected %d tools, got %d", len(want), len(tools))
 	}
 
-	for _, name := range []string{"get_messages", "get_media"} {
+	for _, name := range []string{"get_messages", "get_media", "get_locations"} {
 		if a := tools[name].Annotations; a == nil || !a.ReadOnlyHint {
 			t.Errorf("%s should be annotated read-only: %+v", name, a)
 		}
@@ -487,5 +487,57 @@ func TestChannels(t *testing.T) {
 
 	if res := call(t, session, "get_channel_messages", map[string]any{"channel": alice}, nil); !res.IsError {
 		t.Fatalf("a chat JID must not be accepted as a channel")
+	}
+}
+
+func TestGetLocations(t *testing.T) {
+	st := seededStore(t)
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	for _, l := range []store.Location{
+		{ChatJID: alice, MessageID: "pin", SenderJID: alice, SenderName: "Alice", Latitude: 10.491016, Longitude: -66.902061,
+			Name: "Café", Address: "Av. Principal 12", SentAt: base, UpdatedAt: base},
+		{ChatJID: alice, MessageID: "live", SenderJID: alice, SenderName: "Alice", Live: true, Latitude: 10.5, Longitude: -66.8,
+			Caption: "voy", Sequence: 3, SentAt: base.Add(time.Minute), UpdatedAt: base.Add(5 * time.Minute)},
+	} {
+		if err := st.SetLocation("inst-a", l); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.SetLocation("inst-b", store.Location{ChatJID: alice, MessageID: "other", SenderJID: alice, SentAt: base, UpdatedAt: base}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, _ := startServer(t, st)
+	session := connect(t, srv, "apikey", tokenA)
+
+	var out getLocationsOutput
+	call(t, session, "get_locations", map[string]any{}, &out)
+	if len(out.Locations) != 2 {
+		t.Fatalf("want 2 locations of this account, got %+v", out.Locations)
+	}
+	live, pin := out.Locations[0], out.Locations[1]
+	if !live.Live || live.ID != "live" || live.Latitude != 10.5 || live.Caption != "voy" || live.Sequence != 3 ||
+		live.UpdatedAt != "2026-01-01T12:05:00Z" || live.SentAt != "2026-01-01T12:01:00Z" || live.ChatName != "Alice" {
+		t.Fatalf("live = %+v", live)
+	}
+	if pin.Live || pin.Name != "Café" || pin.Address != "Av. Principal 12" || pin.SenderName != "Alice" ||
+		pin.MapsURL != "https://www.google.com/maps?q=10.491016,-66.902061" {
+		t.Fatalf("pin = %+v", pin)
+	}
+
+	call(t, session, "get_locations", map[string]any{"live_only": true}, &out)
+	if len(out.Locations) != 1 || out.Locations[0].ID != "live" {
+		t.Fatalf("live_only: %+v", out.Locations)
+	}
+	call(t, session, "get_locations", map[string]any{"latest_per_person": true}, &out)
+	if len(out.Locations) != 1 || out.Locations[0].ID != "live" {
+		t.Fatalf("latest_per_person: %+v", out.Locations)
+	}
+	call(t, session, "get_locations", map[string]any{"since": "2026-01-01T12:03:00Z"}, &out)
+	if len(out.Locations) != 1 || out.Locations[0].ID != "live" {
+		t.Fatalf("since: %+v", out.Locations)
+	}
+	if res := call(t, session, "get_locations", map[string]any{"since": "ayer"}, nil); !res.IsError {
+		t.Fatal("an invalid 'since' should be a tool error")
 	}
 }
