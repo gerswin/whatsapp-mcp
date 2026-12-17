@@ -55,16 +55,19 @@ claude mcp add --transport http whatsapp https://tu-dominio/mcp \
   --header "Authorization: Bearer <token-de-la-cuenta>"
 ```
 
-OAuth exige que el servidor sea accesible por HTTPS público. Con un túnel o proxy solo hay que exponer estas rutas:
+OAuth exige que el servidor sea accesible por HTTPS público. Con un túnel o proxy, publica el hostname completo, sin filtrar rutas:
 
 ```yaml
 # cloudflared
 ingress:
   - hostname: wa.example.com
-    path: ^/(mcp|upload/.*|oauth/.*|\.well-known/oauth-.*)$
     service: http://localhost:4020
   - service: http_status:404
 ```
+
+- **No filtres por ruta.** Con un filtro como `path: ^/(mcp|oauth/.*|…)$`, ChatGPT completa la autorización pero no llega a llamar a `/mcp`. Además, el filtro tendría que dejar pasar `/upload/*` para enviar archivos locales.
+- **Un solo conector por túnel.** Si el mismo túnel corre en dos máquinas, Cloudflare reparte las peticiones entre ambas y aparecen errores al azar, como "client_id inválido" o "connection expired". Compruébalo con `cloudflared tunnel info <túnel>`.
+- **Si cambias de servidor**, copia también `oauth.db`. Los conectores ya registrados reusan su `client_id`, y en un servidor sin él la autorización falla con "client_id inválido".
 
 ## Tools
 
@@ -110,11 +113,18 @@ La transcripción envía el audio al servicio configurado (por defecto, OpenAI).
 2. Sube el archivo a esa dirección: `curl -F file=@/ruta/al/archivo <upload_url>`.
 3. Llama `send_media` con ese `upload_id` en lugar de `url`.
 
-Con un asistente que tenga terminal (Claude Code, Codex, un agente con computadora) basta con pedirle "envíale este PDF a Luis". En un chat sin terminal no hay forma de leer archivos de tu disco, así que ahí sigue haciendo falta una URL.
+Está activo siempre, para todas las cuentas del servidor y en todos los conectores, sin configuración adicional. Lo que cambia es qué puede hacer cada asistente:
+
+| Asistente | Cómo enviar un archivo |
+|---|---|
+| Claude Code, Codex u otro agente con terminal | Pídele "envíale este PDF a Luis": sube el archivo con `curl` y lo envía |
+| Claude.ai y ChatGPT (chat) | No pueden leer tu disco ni hacer peticiones HTTP propias: dales una URL pública del archivo |
+
+Los conectores guardan la lista de tools y las instrucciones del servidor al conectarse. Después de actualizar el servidor, reconéctalos (o actualízalos) para que aparezcan `prepare_upload` y los demás cambios.
 
 - La dirección no lleva token: el identificador, imposible de adivinar, es la credencial. Solo sirve para subir **un** archivo, y ese archivo solo se puede enviar desde la cuenta que pidió la dirección.
 - Hasta 64 MB por archivo y 20 subidas pendientes por cuenta. Caducan a los 15 minutos, se borran al enviarse y no sobreviven a un reinicio.
-- Si publicas el servidor con un túnel o proxy que filtra rutas, deja pasar `/upload/*` (ver el ejemplo de cloudflared).
+- La ruta `/upload/*` debe ser accesible desde fuera: no la bloquees en el túnel o proxy.
 
 ## Notas de voz
 
