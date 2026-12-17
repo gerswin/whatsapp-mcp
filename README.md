@@ -7,6 +7,7 @@ Es un solo binario en Go sobre [whatsmeow](https://github.com/tulir/whatsmeow), 
 - **Varias cuentas** en el mismo servidor; cada conexión de un asistente ve solo una.
 - **Historial local**: guarda el texto de los mensajes para listarlos, leerlos y buscarlos.
 - **Imágenes**: el asistente puede abrir fotos y stickers y verlos.
+- **Archivos locales**: envía archivos de tu máquina, no solo los que están en una URL pública.
 - **Notas de voz**: el asistente puede enviar notas de voz leídas con una voz de ElevenLabs (opcional).
 - **Audios**: transcripción con Whisper (o cualquier API compatible con OpenAI). Las notas de voz aparecen como texto en el historial y en la búsqueda.
 - **OAuth 2.1 integrado**, que es lo que piden los conectores de Claude.ai y ChatGPT.
@@ -60,7 +61,7 @@ OAuth exige que el servidor sea accesible por HTTPS público. Con un túnel o pr
 # cloudflared
 ingress:
   - hostname: wa.example.com
-    path: ^/(mcp|oauth/.*|\.well-known/oauth-.*)$
+    path: ^/(mcp|upload/.*|oauth/.*|\.well-known/oauth-.*)$
     service: http://localhost:4020
   - service: http_status:404
 ```
@@ -82,7 +83,8 @@ ingress:
 | `list_channels` | Canales que sigue la cuenta |
 | `get_channel_messages` | Publicaciones de un canal, consultadas a WhatsApp en el momento |
 | `send_text` | Envía texto, opcionalmente citando un mensaje |
-| `send_media` | Envía imagen, video, audio o documento desde una URL pública |
+| `send_media` | Envía imagen, video, audio o documento desde una URL pública o desde un archivo subido con `prepare_upload` |
+| `prepare_upload` | Da una dirección de un solo uso para subir un archivo de tu máquina y enviarlo con `send_media` |
 | `send_voice_note` | Envía una nota de voz leyendo un texto con una voz de ElevenLabs (solo si está configurado) |
 | `send_location` | Envía una ubicación |
 | `send_poll` | Envía una encuesta |
@@ -99,6 +101,20 @@ Los archivos **no se guardan** en el servidor. De cada mensaje con archivo se gu
 - **Documentos**: se leen los de texto plano, imagen y audio. PDF y Office todavía no.
 
 La transcripción envía el audio al servicio configurado (por defecto, OpenAI). Si no quieres eso, deja `WHISPER_API_KEY` vacía o apunta `WHISPER_BASE_URL` a un servicio propio compatible.
+
+## Enviar archivos de tu máquina
+
+`send_media` necesita que el archivo esté en una URL pública, y un asistente no tiene cómo pasarle un archivo local a una tool. Para eso está `prepare_upload`:
+
+1. El asistente llama `prepare_upload` y recibe un `upload_id` y un `upload_url` (`https://tu-servidor/upload/up_…`).
+2. Sube el archivo a esa dirección: `curl -F file=@/ruta/al/archivo <upload_url>`.
+3. Llama `send_media` con ese `upload_id` en lugar de `url`.
+
+Con un asistente que tenga terminal (Claude Code, Codex, un agente con computadora) basta con pedirle "envíale este PDF a Luis". En un chat sin terminal no hay forma de leer archivos de tu disco, así que ahí sigue haciendo falta una URL.
+
+- La dirección no lleva token: el identificador, imposible de adivinar, es la credencial. Solo sirve para subir **un** archivo, y ese archivo solo se puede enviar desde la cuenta que pidió la dirección.
+- Hasta 64 MB por archivo y 20 subidas pendientes por cuenta. Caducan a los 15 minutos, se borran al enviarse y no sobreviven a un reinicio.
+- Si publicas el servidor con un túnel o proxy que filtra rutas, deja pasar `/upload/*` (ver el ejemplo de cloudflared).
 
 ## Notas de voz
 

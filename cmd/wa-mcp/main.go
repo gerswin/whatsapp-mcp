@@ -24,6 +24,7 @@ import (
 	"github.com/gerswin/whatsapp-mcp/internal/mcpserver"
 	"github.com/gerswin/whatsapp-mcp/internal/media"
 	"github.com/gerswin/whatsapp-mcp/internal/store"
+	"github.com/gerswin/whatsapp-mcp/internal/uploads"
 	"github.com/gerswin/whatsapp-mcp/internal/wa"
 )
 
@@ -143,6 +144,12 @@ func serve() error {
 		log.Warn("voice notes are off: both ELEVENLABS_API_KEY and ELEVENLABS_VOICE_ID are needed")
 	}
 
+	// Files posted from the user's machine wait here until they are sent.
+	pending, err := uploads.Open(filepath.Join(dir, "uploads"), 15*time.Minute)
+	if err != nil {
+		return err
+	}
+
 	storeStatus := strings.EqualFold(env("STORE_STATUS", "false"), "true")
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -155,6 +162,7 @@ func serve() error {
 		AutoTranscribe: auto,
 		AutoMaxSeconds: envInt("WHISPER_MAX_SECONDS", 600),
 		Speaker:        speaker,
+		Uploads:        pending,
 		StoreStatus:    storeStatus,
 		Log:            log,
 	})
@@ -181,6 +189,7 @@ func serve() error {
 		Version:       version,
 		Transcription: transcriber != nil,
 		VoiceNotes:    speaker != nil,
+		Uploads:       pending,
 		StatusUpdates: storeStatus,
 	})
 	if err != nil {
@@ -200,6 +209,19 @@ func serve() error {
 	go func() {
 		if err := admin.Serve(ctx, adminListener, mgr); err != nil {
 			log.Error("admin socket stopped", "err", err)
+		}
+	}()
+
+	go func() {
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				pending.Sweep()
+			}
 		}
 	}()
 

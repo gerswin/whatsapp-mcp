@@ -342,3 +342,24 @@ func TestCaptureLocations(t *testing.T) {
 		t.Fatalf("messages = %d, want 2", len(msgs))
 	}
 }
+
+func TestSniffMime(t *testing.T) {
+	png := []byte("\x89PNG\r\n\x1a\n")
+	for _, c := range []struct {
+		data               []byte
+		declared, filename string
+		want               string
+	}{
+		{png, "application/octet-stream", "foto.bin", "image/png"},                         // content wins
+		{[]byte("OggS\x00"), "audio/mpeg", "nota.mp3", "application/ogg"},                  // even over a wrong claim
+		{[]byte{0, 1, 2}, "application/vnd.ms-excel; x=1", "", "application/vnd.ms-excel"}, // then what was declared
+		{[]byte{0, 1, 2}, "application/octet-stream", "Informe.PDF", "application/pdf"},    // then the name
+		{[]byte("a,b\n1,2\n"), "text/plain", "datos.csv", "text/csv"},
+		{[]byte("PK\x03\x04"), "application/octet-stream", "Ventas.XLSX", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
+		{[]byte{0, 1, 2}, "", "sin-extension", "application/octet-stream"},
+	} {
+		if got := sniffMime(c.data, c.declared, c.filename); got != c.want {
+			t.Errorf("sniffMime(%q, %q) = %q, want %q", c.declared, c.filename, got, c.want)
+		}
+	}
+}

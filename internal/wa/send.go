@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	mimetypes "mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -96,10 +97,12 @@ func (m *Manager) quote(client *whatsmeow.Client, account string, chat types.JID
 	}
 }
 
-// MediaRequest describes a file to send, fetched from a public URL.
+// MediaRequest describes a file to send: one fetched from a public URL, or
+// one uploaded beforehand (see internal/uploads).
 type MediaRequest struct {
 	To       string
 	URL      string
+	UploadID string
 	Type     string // image, video, audio or document
 	Caption  string
 	Filename string
@@ -111,16 +114,39 @@ func (m *Manager) SendMedia(ctx context.Context, account string, req MediaReques
 		return Sent{}, err
 	}
 
-	data, mime, err := m.fetch(ctx, req.URL)
-	if err != nil {
-		return Sent{}, err
+	var data []byte
+	var mime, name string
+	if req.UploadID != "" {
+		if m.uploads == nil {
+			return Sent{}, errors.New("file uploads are not enabled on this server")
+		}
+		raw, info, err := m.uploads.Read(account, req.UploadID)
+		if err != nil {
+			return Sent{}, err
+		}
+		data, mime, name = raw, sniffMime(raw, info.Mime, info.Filename), info.Filename
+	} else {
+		if data, mime, err = m.fetch(ctx, req.URL); err != nil {
+			return Sent{}, err
+		}
+		name = filenameFromURL(req.URL)
+	}
+	if req.Filename != "" {
+		name = req.Filename
+	}
+	if name == "" {
+		name = "file"
+	}
+	source := "URL"
+	if req.UploadID != "" {
+		source = "upload"
 	}
 
 	var msg *waE2E.Message
 	switch req.Type {
 	case "image":
 		if !strings.HasPrefix(mime, "image/") {
-			return Sent{}, fmt.Errorf("that URL is not an image (it is %s)", mime)
+			return Sent{}, fmt.Errorf("that %s is not an image (it is %s)", source, mime)
 		}
 		up, err := client.Upload(ctx, data, whatsmeow.MediaImage)
 		if err != nil {
@@ -135,7 +161,7 @@ func (m *Manager) SendMedia(ctx context.Context, account string, req MediaReques
 
 	case "video":
 		if !strings.HasPrefix(mime, "video/") {
-			return Sent{}, fmt.Errorf("that URL is not a video (it is %s)", mime)
+			return Sent{}, fmt.Errorf("that %s is not a video (it is %s)", source, mime)
 		}
 		up, err := client.Upload(ctx, data, whatsmeow.MediaVideo)
 		if err != nil {
@@ -149,7 +175,7 @@ func (m *Manager) SendMedia(ctx context.Context, account string, req MediaReques
 
 	case "audio":
 		if !strings.HasPrefix(mime, "audio/") && mime != "application/ogg" {
-			return Sent{}, fmt.Errorf("that URL is not an audio file (it is %s)", mime)
+			return Sent{}, fmt.Errorf("that %s is not an audio file (it is %s)", source, mime)
 		}
 		up, err := client.Upload(ctx, data, whatsmeow.MediaAudio)
 		if err != nil {
@@ -172,10 +198,6 @@ func (m *Manager) SendMedia(ctx context.Context, account string, req MediaReques
 		if err != nil {
 			return Sent{}, fmt.Errorf("upload to WhatsApp failed: %w", err)
 		}
-		name := req.Filename
-		if name == "" {
-			name = filenameFromURL(req.URL)
-		}
 		msg = &waE2E.Message{DocumentMessage: &waE2E.DocumentMessage{
 			URL: &up.URL, DirectPath: &up.DirectPath, MediaKey: up.MediaKey,
 			FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: &up.FileLength,
@@ -186,7 +208,12 @@ func (m *Manager) SendMedia(ctx context.Context, account string, req MediaReques
 		return Sent{}, errors.New("type must be one of: image, video, audio, document")
 	}
 
-	return m.deliver(ctx, client, account, jid, msg)
+	sent, err := m.deliver(ctx, client, account, jid, msg)
+	if err == nil && req.UploadID != "" {
+		// Sent files are not kept; a failed send leaves it for a retry.
+		m.uploads.Delete(req.UploadID)
+	}
+	return sent, err
 }
 
 // SendVoiceNote reads text aloud with the configured text-to-speech voice and
@@ -379,17 +406,57 @@ func (m *Manager) fetch(ctx context.Context, rawURL string) (data []byte, mime s
 		return nil, "", errors.New("the file is larger than 64 MB")
 	}
 
-	// Trust the content over the header: servers often send octet-stream.
-	mime = http.DetectContentType(data)
-	if mime == "application/octet-stream" || strings.HasPrefix(mime, "text/plain") {
-		if header := strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0]); header != "" {
-			mime = header
-		}
+	return data, sniffMime(data, resp.Header.Get("Content-Type"), ""), nil
+}
+
+// documentTypes are the documents people send most whose content does not
+// give the type away (Office files look like a zip) and that the system's
+// table may not know: a minimal container image has none.
+var documentTypes = map[string]string{
+	".csv":  "text/csv",
+	".txt":  "text/plain",
+	".doc":  "application/msword",
+	".xls":  "application/vnd.ms-excel",
+	".ppt":  "application/vnd.ms-powerpoint",
+	".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+	".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+	".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+}
+
+// sniffMime decides the type of a file. The content is trusted over what was
+// declared (servers and upload clients often say octet-stream); when the
+// content does not tell, the declared type and then the file name do.
+func sniffMime(data []byte, declared, filename string) string {
+	generic := func(t string) bool {
+		return t == "" || t == "application/octet-stream" || strings.HasPrefix(t, "text/plain")
 	}
-	if i := strings.Index(mime, ";"); i >= 0 {
-		mime = strings.TrimSpace(mime[:i])
+	bare := func(t string) string {
+		t, _, _ = strings.Cut(t, ";")
+		return strings.ToLower(strings.TrimSpace(t))
 	}
-	return data, mime, nil
+
+	ext := strings.ToLower(path.Ext(filename))
+	detected := bare(http.DetectContentType(data))
+	// A zip with an Office name is that Office document.
+	if t, ok := documentTypes[ext]; ok && detected == "application/zip" {
+		return t
+	}
+	if !generic(detected) {
+		return detected
+	}
+	if t := bare(declared); !generic(t) {
+		return t
+	}
+	if t, ok := documentTypes[ext]; ok {
+		return t
+	}
+	if t := bare(mimetypes.TypeByExtension(ext)); t != "" {
+		return t
+	}
+	if t := bare(declared); t != "" {
+		return t
+	}
+	return detected
 }
 
 func (m *Manager) fetchClient() *http.Client {
