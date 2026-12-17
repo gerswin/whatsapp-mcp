@@ -13,6 +13,7 @@ import (
 
 	"github.com/gerswin/whatsapp-mcp/internal/media"
 	"github.com/gerswin/whatsapp-mcp/internal/store"
+	"github.com/gerswin/whatsapp-mcp/internal/uploads"
 	"github.com/gerswin/whatsapp-mcp/internal/wa"
 )
 
@@ -22,6 +23,10 @@ type tools struct {
 	Backend
 	store   *store.Store
 	account string
+	// uploads is nil when sending local files is turned off.
+	uploads *uploads.Store
+	// baseURL is the externally visible origin of this server.
+	baseURL string
 }
 
 func (t *tools) register(s *mcp.Server, voiceNotes bool) {
@@ -65,9 +70,20 @@ func (t *tools) register(s *mcp.Server, voiceNotes bool) {
 	addTool(s, "send_text", "Send text message",
 		"Send a text message to a person or group. Optionally reply to (quote) a previous message.",
 		sends, t.sendText)
-	addTool(s, "send_media", "Send media from URL",
-		"Send an image, video, audio or document that is available at a public URL.",
-		sends, t.sendMedia)
+	if t.uploads != nil {
+		addTool(s, "send_media", "Send media",
+			"Send an image, video, audio or document: either one available at a public URL, or a file from the user's machine uploaded first with prepare_upload.",
+			sends, t.sendMedia)
+		addTool(s, "prepare_upload", "Prepare a file upload",
+			"Get a one-time address to upload a file from the user's machine, so it can be sent with send_media. "+
+				"Post the file to upload_url as multipart form field \"file\" (curl -F file=@/path/to/file <upload_url>), then call send_media with the upload_id. "+
+				"Nothing is sent to anyone by this tool. Files of up to 64 MB; the address takes one file and expires if unused.",
+			sends, t.prepareUpload)
+	} else {
+		addTool(s, "send_media", "Send media from URL",
+			"Send an image, video, audio or document that is available at a public URL.",
+			sends, t.sendMedia)
+	}
 	if voiceNotes {
 		addTool(s, "send_voice_note", "Send voice note",
 			"Speak a text with this server's synthetic voice and send it as a voice note to a person or group. Write the text the way it should be said aloud, in the recipient's language, without emojis, markdown or URLs.",
@@ -689,7 +705,8 @@ func (t *tools) sendText(ctx context.Context, in sendTextInput) (sentOutput, err
 
 type sendMediaInput struct {
 	To       string `json:"to" jsonschema:"recipient phone number or JID"`
-	URL      string `json:"url" jsonschema:"public http(s) URL of the file"`
+	URL      string `json:"url,omitempty" jsonschema:"public http(s) URL of the file; give this or upload_id"`
+	UploadID string `json:"upload_id,omitempty" jsonschema:"id from prepare_upload of a file uploaded from the user's machine; give this or url"`
 	Type     string `json:"type" jsonschema:"one of: image, video, audio, document"`
 	Caption  string `json:"caption,omitempty" jsonschema:"text shown with the media (not used for audio)"`
 	Filename string `json:"filename,omitempty" jsonschema:"file name shown to the recipient (documents)"`
@@ -702,17 +719,51 @@ func (t *tools) sendMedia(ctx context.Context, in sendMediaInput) (sentOutput, e
 	default:
 		return sentOutput{}, errors.New("type must be one of: image, video, audio, document")
 	}
-	if !strings.HasPrefix(in.URL, "http://") && !strings.HasPrefix(in.URL, "https://") {
+	in.URL, in.UploadID = strings.TrimSpace(in.URL), strings.TrimSpace(in.UploadID)
+	switch {
+	case in.URL != "" && in.UploadID != "":
+		return sentOutput{}, errors.New("give either url or upload_id, not both")
+	case in.UploadID != "":
+		if t.uploads == nil {
+			return sentOutput{}, errors.New("file uploads are not enabled on this server; give a url")
+		}
+	case in.URL == "":
+		return sentOutput{}, errors.New("url or upload_id is required")
+	case !strings.HasPrefix(in.URL, "http://") && !strings.HasPrefix(in.URL, "https://"):
 		return sentOutput{}, errors.New("url must be an http(s) URL")
 	}
 
 	return sent(t.SendMedia(ctx, t.account, wa.MediaRequest{
 		To:       in.To,
 		URL:      in.URL,
+		UploadID: in.UploadID,
 		Type:     mediaType,
 		Caption:  in.Caption,
 		Filename: in.Filename,
 	}))
+}
+
+type prepareUploadOutput struct {
+	UploadID  string `json:"upload_id" jsonschema:"pass this to send_media once the file is uploaded"`
+	UploadURL string `json:"upload_url" jsonschema:"POST the file here as multipart form field 'file'"`
+	ExpiresAt string `json:"expires_at" jsonschema:"RFC 3339 timestamp; upload and send before this"`
+	MaxBytes  int    `json:"max_bytes"`
+}
+
+func (t *tools) prepareUpload(_ context.Context, _ struct{}) (prepareUploadOutput, error) {
+	if t.baseURL == "" {
+		return prepareUploadOutput{}, errors.New("this server does not know its public address (PUBLIC_URL), so it cannot hand out upload addresses")
+	}
+	slot, err := t.uploads.Reserve(t.account)
+	if err != nil {
+		return prepareUploadOutput{}, err
+	}
+	return prepareUploadOutput{
+		UploadID:  slot.ID,
+		UploadURL: t.baseURL + UploadPath + "/" + slot.ID,
+		ExpiresAt: slot.Expires.Format(time.RFC3339),
+		MaxBytes:  uploads.MaxBytes,
+	}, nil
 }
 
 type sendVoiceNoteInput struct {

@@ -27,6 +27,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	msgstore "github.com/gerswin/whatsapp-mcp/internal/store"
+	"github.com/gerswin/whatsapp-mcp/internal/uploads"
 )
 
 // Transcriber turns recorded speech into text (see internal/media.Whisper).
@@ -51,6 +52,9 @@ type Options struct {
 	AutoMaxSeconds int
 	// Speaker is nil when text-to-speech is not configured.
 	Speaker Speaker
+	// Uploads holds files posted from the user's machine for send_media;
+	// nil turns that off.
+	Uploads *uploads.Store
 	// StoreStatus keeps contacts' status updates as a chat of their own.
 	StoreStatus bool
 	Log         *slog.Logger
@@ -64,6 +68,7 @@ type Manager struct {
 	autoEnabled    bool
 	autoMaxSeconds int
 	speaker        Speaker
+	uploads        *uploads.Store
 	storeStatus    bool
 	log            *slog.Logger
 
@@ -122,6 +127,7 @@ func NewManager(ctx context.Context, opts Options) (*Manager, error) {
 		autoEnabled:    opts.AutoTranscribe && opts.Transcriber != nil,
 		autoMaxSeconds: opts.AutoMaxSeconds,
 		speaker:        opts.Speaker,
+		uploads:        opts.Uploads,
 		storeStatus:    opts.StoreStatus,
 		log:            opts.Log,
 		clients:        map[string]*whatsmeow.Client{},
@@ -337,6 +343,9 @@ func (m *Manager) Remove(ctx context.Context, name string) error {
 
 	if err := m.store.DeleteAccount(name); err != nil {
 		return err
+	}
+	if m.uploads != nil {
+		m.uploads.DeleteAccount(name)
 	}
 	if m.OnRemove != nil {
 		m.OnRemove(name)

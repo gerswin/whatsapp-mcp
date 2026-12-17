@@ -16,10 +16,14 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/gerswin/whatsapp-mcp/internal/store"
+	"github.com/gerswin/whatsapp-mcp/internal/uploads"
 	"github.com/gerswin/whatsapp-mcp/internal/wa"
 )
 
 const Path = "/mcp"
+
+// UploadPath is where files are posted, as UploadPath/<upload id>.
+const UploadPath = "/upload"
 
 // statusChat is the chat that holds contacts' status updates, when kept.
 const statusChat = "status@broadcast"
@@ -60,9 +64,16 @@ type Config struct {
 	VoiceNotes bool
 	// StatusUpdates tells the assistant that status updates are being kept.
 	StatusUpdates bool
+	// Uploads enables prepare_upload and the upload route, so files on the
+	// user's machine can be sent; nil turns them off.
+	Uploads *uploads.Store
 }
 
 type accountKey struct{}
+
+// baseURLKey carries the externally visible origin of the request, which
+// the upload URLs handed to the assistant are built from.
+type baseURLKey struct{}
 
 type endpoint struct {
 	Config
@@ -88,7 +99,8 @@ func Register(r *gin.Engine, cfg Config) (revoke func(account string) error, err
 		if account == "" {
 			return nil
 		}
-		return e.newServer(account, schemas)
+		baseURL, _ := req.Context().Value(baseURLKey{}).(string)
+		return e.newServer(account, baseURL, schemas)
 	}, &mcp.StreamableHTTPOptions{
 		Stateless:    true,
 		JSONResponse: true,
@@ -100,6 +112,9 @@ func Register(r *gin.Engine, cfg Config) (revoke func(account string) error, err
 	})
 
 	oauth.routes(r)
+	if cfg.Uploads != nil {
+		r.POST(UploadPath+"/:id", e.receiveUpload)
+	}
 	r.Any(Path, e.authenticate, gin.WrapH(handler))
 	return oauth.revokeAccount, nil
 }
@@ -112,7 +127,9 @@ func (e *endpoint) authenticate(c *gin.Context) {
 		return
 	}
 
-	c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), accountKey{}, account))
+	ctx := context.WithValue(c.Request.Context(), accountKey{}, account)
+	ctx = context.WithValue(ctx, baseURLKey{}, e.oauth.baseURL(c))
+	c.Request = c.Request.WithContext(ctx)
 	c.Next()
 }
 
@@ -140,7 +157,7 @@ func (e *endpoint) resolveAccount(c *gin.Context) string {
 	return account
 }
 
-func (e *endpoint) newServer(account string, schemas *mcp.SchemaCache) *mcp.Server {
+func (e *endpoint) newServer(account, baseURL string, schemas *mcp.SchemaCache) *mcp.Server {
 	instructions := "WhatsApp account \"" + account + "\". " +
 		"Recipients (\"to\", \"chat\") accept a phone number in international format (with country code) " +
 		"or a WhatsApp JID (…@s.whatsapp.net for people, …@g.us for groups); prefer the JIDs returned by list_chats. " +
@@ -157,6 +174,9 @@ func (e *endpoint) newServer(account string, schemas *mcp.SchemaCache) *mcp.Serv
 	if e.VoiceNotes {
 		instructions += " send_voice_note speaks a text with a synthetic voice and delivers it as a voice note; use it only when the user asks for a voice note or audio, not in place of a text message."
 	}
+	if e.Uploads != nil {
+		instructions += " To send a file that is on the user's machine, call prepare_upload, post the file to the upload_url it returns (for example with curl) and pass its upload_id to send_media; this needs a shell or another way to make HTTP requests with local files."
+	}
 	if e.StatusUpdates {
 		instructions += " Status updates posted by contacts are kept in the chat \"" + statusChat + "\"; they are not conversations and cannot be replied to from here."
 	}
@@ -170,7 +190,7 @@ func (e *endpoint) newServer(account string, schemas *mcp.SchemaCache) *mcp.Serv
 		SchemaCache:  schemas,
 	})
 
-	t := &tools{Backend: e.Backend, store: e.Store, account: account}
+	t := &tools{Backend: e.Backend, store: e.Store, account: account, uploads: e.Uploads, baseURL: baseURL}
 	t.register(server, e.VoiceNotes)
 
 	return server

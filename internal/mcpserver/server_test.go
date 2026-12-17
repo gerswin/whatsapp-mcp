@@ -1,9 +1,11 @@
 package mcpserver
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -15,6 +17,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/gerswin/whatsapp-mcp/internal/store"
+	"github.com/gerswin/whatsapp-mcp/internal/uploads"
 	"github.com/gerswin/whatsapp-mcp/internal/wa"
 )
 
@@ -30,6 +33,7 @@ type fakeBackend struct {
 	Backend
 	texts []sentText
 	voice []sentText
+	media []wa.MediaRequest
 }
 
 type sentText struct{ account, to, text, replyTo string }
@@ -60,6 +64,11 @@ func (f *fakeBackend) SendText(_ context.Context, account, to, text, replyTo str
 func (f *fakeBackend) SendVoiceNote(_ context.Context, account, to, text, replyTo string) (wa.Sent, error) {
 	f.voice = append(f.voice, sentText{account, to, text, replyTo})
 	return wa.Sent{MessageID: "VOICE1", Chat: alice, Timestamp: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)}, nil
+}
+
+func (f *fakeBackend) SendMedia(_ context.Context, _ string, req wa.MediaRequest) (wa.Sent, error) {
+	f.media = append(f.media, req)
+	return wa.Sent{MessageID: "MEDIA1", Chat: alice, Timestamp: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)}, nil
 }
 
 func (*fakeBackend) Media(_ context.Context, account, chat, id string) (*wa.Media, error) {
@@ -100,6 +109,9 @@ func (h headerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return http.DefaultTransport.RoundTrip(req)
 }
 
+// lastUploads is the upload store of the last startServer call.
+var lastUploads *uploads.Store
+
 // revokeAccount is the function returned by the last Register call.
 var revokeAccount func(string) error
 
@@ -115,9 +127,14 @@ func startServer(t *testing.T, st *store.Store) (*httptest.Server, *fakeBackend)
 		t.Cleanup(func() { st.Close() })
 	}
 
+	pending, err := uploads.Open(filepath.Join(t.TempDir(), "uploads"), time.Minute)
+	if err != nil {
+		t.Fatalf("open uploads: %v", err)
+	}
+	lastUploads = pending
+
 	backend := &fakeBackend{}
 	r := gin.New()
-	var err error
 	if revokeAccount, err = Register(r, Config{
 		Backend:       backend,
 		Accounts:      backend,
@@ -126,6 +143,7 @@ func startServer(t *testing.T, st *store.Store) (*httptest.Server, *fakeBackend)
 		Version:       "test",
 		Transcription: true,
 		VoiceNotes:    true,
+		Uploads:       pending,
 	}); err != nil {
 		t.Fatalf("Register: %v", err)
 	}
@@ -301,6 +319,80 @@ func TestSendTextAndInputValidation(t *testing.T) {
 	}
 }
 
+// postFile uploads content to url as multipart form field "file".
+func postFile(t *testing.T, url, field, name string, content []byte) (int, map[string]any) {
+	t.Helper()
+	var body bytes.Buffer
+	form := multipart.NewWriter(&body)
+	part, err := form.CreateFormFile(field, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	part.Write(content)
+	form.Close()
+
+	resp, err := http.Post(url, form.FormDataContentType(), &body)
+	if err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+	defer resp.Body.Close()
+	var out map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	return resp.StatusCode, out
+}
+
+func TestSendLocalFile(t *testing.T) {
+	srv, backend := startServer(t, nil)
+	session := connect(t, srv, "apikey", tokenA)
+
+	var slot prepareUploadOutput
+	call(t, session, "prepare_upload", map[string]any{}, &slot)
+	if !strings.HasPrefix(slot.UploadURL, srv.URL+UploadPath+"/") || !strings.HasSuffix(slot.UploadURL, slot.UploadID) {
+		t.Fatalf("unexpected upload address: %+v", slot)
+	}
+
+	// The upload itself carries no token: the address is the credential.
+	if status, out := postFile(t, slot.UploadURL, "attachment", "a.pdf", []byte("x")); status != http.StatusBadRequest {
+		t.Fatalf("a wrong field name = %d %v", status, out)
+	}
+	status, out := postFile(t, slot.UploadURL, "file", "../informe final.pdf", []byte("%PDF-1.4 contenido"))
+	if status != http.StatusOK || out["upload_id"] != slot.UploadID || out["filename"] != "informe final.pdf" {
+		t.Fatalf("upload = %d %v", status, out)
+	}
+	if status, _ := postFile(t, slot.UploadURL, "file", "otro.pdf", []byte("x")); status != http.StatusConflict {
+		t.Fatalf("a second file to the same address = %d, want 409", status)
+	}
+	if status, _ := postFile(t, srv.URL+UploadPath+"/up_00000000000000000000000000000000", "file", "a.pdf", []byte("x")); status != http.StatusNotFound {
+		t.Fatalf("an unknown address = %d, want 404", status)
+	}
+
+	var sent sentOutput
+	call(t, session, "send_media", map[string]any{"to": "5511911112222", "upload_id": slot.UploadID, "type": "document"}, &sent)
+	if sent.MessageID != "MEDIA1" || len(backend.media) != 1 || backend.media[0].UploadID != slot.UploadID || backend.media[0].URL != "" {
+		t.Fatalf("unexpected send: %+v %+v", sent, backend.media)
+	}
+
+	// The file belongs to the account that reserved the address.
+	if _, _, err := lastUploads.Read("inst-b", slot.UploadID); err == nil {
+		t.Fatal("another account could read the upload")
+	}
+	if data, info, err := lastUploads.Read("inst-a", slot.UploadID); err != nil || string(data) != "%PDF-1.4 contenido" || info.Filename != "informe final.pdf" {
+		t.Fatalf("Read = %q %+v %v", data, info, err)
+	}
+
+	for _, args := range []map[string]any{
+		{"to": "5511911112222", "type": "document"},
+		{"to": "5511911112222", "type": "document", "url": "https://example.com/a.pdf", "upload_id": slot.UploadID},
+	} {
+		if res := call(t, session, "send_media", args, nil); !res.IsError {
+			t.Fatalf("send_media %v should be a tool error", args)
+		}
+	}
+	if len(backend.media) != 1 {
+		t.Fatalf("invalid calls reached SendMedia (%d calls)", len(backend.media))
+	}
+}
+
 func TestSendVoiceNote(t *testing.T) {
 	srv, backend := startServer(t, nil)
 	session := connect(t, srv, "apikey", tokenA)
@@ -402,7 +494,7 @@ func TestToolList(t *testing.T) {
 		"get_status", "list_chats", "get_messages", "search_messages", "get_media", "get_locations",
 		"list_contacts", "check_numbers", "list_groups", "get_group_info",
 		"list_channels", "get_channel_messages",
-		"send_text", "send_media", "send_voice_note", "send_location", "send_poll", "react_to_message", "mark_read",
+		"send_text", "send_media", "prepare_upload", "send_voice_note", "send_location", "send_poll", "react_to_message", "mark_read",
 	}
 	for _, name := range want {
 		if _, ok := tools[name]; !ok {
